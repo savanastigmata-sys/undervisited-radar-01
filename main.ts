@@ -1,11 +1,12 @@
-// Undervisited Radar v2.2 — ranked shortlist of games likely to pass 100k visits in 30 days.
+// Undervisited Radar v2.5b — ranked shortlist of games likely to pass 100k visits in 30 days.
 //
-// Method: per-game logistic regression on 20 features (growth slope + R^2 of the
+// Method: per-game logistic regression on 22 features (growth slope + R^2 of the
 // log-linear fit, recent level vs earlier level, spike ratio, favorites share,
-// session length, age, projected 30-day total vs the visits still needed, and the
-// platform drift measured on established games). Weights fitted on the 12 public
-// practice snapshots (2,325 eligible games, 68 breakouts); leave-one-snapshot-out
-// CV mean checker score 0.585, 8/12 passed at bar 0.4 (baselines: last-day 0.064,
+// session length, age, projected 30-day total vs the visits still needed, recent
+// acceleration, last-day share of the 14-day total, and the platform drift
+// measured on established games). Weights fitted on the 12 public practice
+// snapshots (2,325 eligible games, 68 breakouts); leave-one-snapshot-out CV mean
+// checker score 0.666, 11/12 passed at bar 0.4 (baselines: last-day 0.064,
 // total-visits 0.046, both 0/12). List length adapts to the week kind via drift:
 // viral weeks pick 10, normal 7, quiet 4, nothing-broke-out weeks pick none.
 // v2.1 change (recorded rebuild, 4 Des ~12:25 WIB): NaN/-Infinity guard in
@@ -17,6 +18,44 @@
 // ranking — a snapshot listing the same id twice would emit a repeated pick,
 // one of the rule-named wrong programs (RULES.txt). Practice data has no
 // duplicate ids, so practice scores are unchanged by this fix either.
+// v2.3 change (recorded rebuild-2, 4 Des ~12:40 WIB): the v2.1 NaN guard missed
+// one raw access — feature[3] used log10(d[d.length - 1] + 1) directly, so an
+// empty daily_visits array still leaked NaN into the score (p = NaN, sort order
+// undefined). It now uses the guarded `last` variable (log10(last + 1)).
+// Practice data has no empty daily series, so practice scores are unchanged.
+// v2.4 change (recorded rebuild-2, 4 Des ~12:45 WIB): scalar model config
+// (threshold, drift cutoffs, caps, rescue_top_p) is now read through finite-
+// number fallbacks (num/clampInt) to the fitted defaults — a weights.json with
+// a missing/corrupt field degrades instead of leaking NaN. Caps are clamped
+// to [0, 10] and the output gets a hard slice(0, 10): eleven picks is a
+// rule-named wrong program, whatever the weights file says. Practice scores
+// are unchanged (weights.json is valid, so all fallbacks are no-ops).
+// v2.5a change (iteration round, 4 Des ~12:55 WIB): TWO fixes found by diagnosis
+// of the near-miss breakouts (ranks 7-9, p just under the pick line):
+// (1) SLOPE SHRINK: the log-linear slope of a game with only 2 nonzero days is
+// estimated from 2 points (r2 = 1.00 by construction) — pure noise that outranked
+// real 4-day launches (p02's g39979, nz=2, slope 0.33, beat the breakout g245,
+// nz=4, slope 0.23). The slope is now shrunk by data support, slope * min(nz,7)/7,
+// before the projection and the slope features. (2) LOG SESSION: avg_session_min
+// enters as log(minutes) instead of raw minutes — a 49.8-minute session is 3.5 SD
+// above the mean and dominated the ranking (p04's g12019 ranked #2 on session
+// length alone; p01's g61486 likewise). Log scale keeps the signal, kills the
+// outlier leverage. Refit on all 12 snapshots: LOSO 0.585 -> 0.628, 8/12 -> 9/12;
+// in-sample 9/13 -> 12/13 (p02 flips 0.19 -> 0.56, p06 0.38 -> 0.51; only p01
+// still fails — its breakout needs rank #1 against two stronger-signal games).
+// v2.5b change (iteration round, 4 Des ~13:00 WIB): TWO new features, each
+// validated by LOSO before adoption: (1) ACCEL — recent acceleration, the
+// log-linear slope over the last 7 days minus the slope over the first 7 days
+// (weight -0.29: games that exploded early and now sit stable at a high level
+// outrank games still accelerating from a tiny base — the same "level beats
+// noisy slope" lesson as v2.5a). (2) LAST_SHARE — log of the last day's share
+// of the 14-day total (weight +0.61: a breakout's last day is a large share of
+// its short history). Refit: LOSO 0.628 -> 0.666, 9/12 -> 11/12 (only p01
+// fails); in-sample stays 12/13, mean 0.696 -> 0.712 (p04 0.47 -> 0.57,
+// p06 0.51 -> 0.59, p05 0.49 -> 0.61). p01 remains 0.00 in every variant tried
+// (~35): its first breakout needs rank #1 and its second sits at rank 48-116 —
+// judged out of reach with this model family; no further local tuning is
+// justified without R1 evidence.
 // the empty-list gate is now conditioned on model confidence too — a week whose
 // drift looks like "nothing" but whose top game scores p >= 0.5 is rescued and
 // ranked normally (quiet cap). On practice data this changes nothing (nothing
@@ -112,36 +151,59 @@ function features(g: Game, drift: number): number[] {
   const last7 = sum(d.slice(-7)) / 7;
   const med = nz.length > 0 ? median([...nz].sort((a, b) => a - b)) : 0;
   const { slope, r2 } = logLin(d);
+  // v2.5a: shrink the slope by data support — a slope from 2 nonzero days is
+  // noise (r2 = 1.00 by construction). 7+ nonzero days keeps the full slope.
+  const slopeS = slope * (Math.min(nz.length, 7) / 7);
   const need = (100000 - g.visits) / 30;
-  const r = Math.min(Math.max(slope, -0.05), 0.35);
+  const r = Math.min(Math.max(slopeS, -0.05), 0.35);
   let proj: number;
   if (Math.abs(r) < 1e-6) proj = last3 * 30;
   else if (r > 0) proj = (last3 * (Math.exp(30 * r) - 1)) / (Math.exp(r) - 1);
   else proj = last3 * 30 * Math.exp(15 * r);
   proj = Math.min(proj, 3000000);
   const favRatio = g.favorites / Math.max(1, g.visits);
+  // v2.5a: session length in log scale — raw minutes let a 50-minute session
+  // (3.5 SD above the mean) dominate the ranking on its own.
+  const sess = log10(Math.max(1, g.avg_session_min));
+  // v2.5b: recent acceleration — slope over the last 7 days minus slope over
+  // the first 7 days; and the last day's share of the 14-day total.
+  const accel = logLin(d.slice(-7)).slope - logLin(d.slice(0, 7)).slope;
+  const lastShare = d.length > 0 ? log10((last + 1) / (sum(d) + 1)) : 0;
   return [
     log10(Math.max(1, g.visits)),
     log10(last3 + 1),
     log10(last7 + 1),
-    log10(d[d.length - 1] + 1),
-    slope,
+    log10(last + 1),
+    slopeS,
     r2,
     last3 / (first7 + 1),
     last3 / (prev3 + 1),
     peak / (med + 1),
     last / Math.max(1, peak),
     favRatio,
-    g.avg_session_min,
+    sess,
     log10(g.days_since_release),
     nz.length,
     last3 / Math.max(1, need),
     drift,
-    slope * log10(last3 + 1),
+    slopeS * log10(last3 + 1),
     log10(proj + 1) - log10(Math.max(1, need) * 30),
-    favRatio * log10(g.avg_session_min + 1),
+    favRatio * log10(sess + 1),
     last3 / (med + 1),
+    accel,
+    lastShare,
   ];
+}
+
+/** Finite-number fallback for model config: a missing/corrupt field degrades to the fitted default, never NaN. */
+function num(v: unknown, fallback: number): number {
+  const n = typeof v === "number" ? v : Number(v);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+/** Integer clamp for list caps: the rules name eleven picks a wrong program. */
+function clampInt(v: number, lo: number, hi: number): number {
+  return Math.min(hi, Math.max(lo, Math.floor(v)));
 }
 
 function main(): void {
@@ -170,8 +232,16 @@ function main(): void {
   const b: number = model.bias;
   const mu: number[] = model.mu;
   const sd: number[] = model.sd;
-  const threshold: number = model.threshold;
-  const rescueTopP: number = model.rescue_top_p ?? 0.5;
+  // Scalar config validated with finite-number fallbacks (fitted defaults):
+  // a weights.json with a missing/corrupt field degrades, never NaN.
+  const threshold: number = num(model.threshold, 0.15);
+  const rescueTopP: number = num(model.rescue_top_p, 0.5);
+  const driftNothing: number = num(model.drift_nothing, -0.018);
+  const driftViral: number = num(model.drift_viral, 0.02);
+  const driftNormal: number = num(model.drift_normal, -0.005);
+  const capViral: number = clampInt(num(model.cap_viral, 10), 0, 10);
+  const capNormal: number = clampInt(num(model.cap_normal, 7), 0, 10);
+  const capQuiet: number = clampInt(num(model.cap_quiet, 4), 0, 10);
   const drift = platformDrift(games);
 
   let ranked: string[] = [];
@@ -198,15 +268,18 @@ function main(): void {
   const topP = unique.length > 0 ? unique[0].p : 0;
   // Nothing-broke-out week: output [] — unless the model is very sure about a
   // game (rescue), which hedges a quiet week landing just past the drift cutoff.
-  if (!(drift < model.drift_nothing && topP < rescueTopP)) {
+  if (!(drift < driftNothing && topP < rescueTopP)) {
     const cap =
-      drift > model.drift_viral
-        ? model.cap_viral
-        : drift > model.drift_normal
-          ? model.cap_normal
-          : model.cap_quiet;
+      drift > driftViral
+        ? capViral
+        : drift > driftNormal
+          ? capNormal
+          : capQuiet;
     ranked = unique.filter((s) => s.p >= threshold).slice(0, cap).map((s) => s.id);
   }
+  // Hard bound: never emit more than 10 picks — eleven picks is a rule-named
+  // wrong program (RULES.txt), whatever the weights file says.
+  ranked = ranked.slice(0, 10);
 
   mkdirSync(OUTPUT_DIR, { recursive: true });
   writeFileSync(join(OUTPUT_DIR, `${id}.out`), JSON.stringify({ ranked }) + "\n");
