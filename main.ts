@@ -1,14 +1,27 @@
-// Undervisited Radar v2.5b — ranked shortlist of games likely to pass 100k visits in 30 days.
+// Undervisited Radar v2.8 — ranked shortlist of games likely to pass 100k visits in 30 days.
 //
-// Method: per-game logistic regression on 22 features (growth slope + R^2 of the
-// log-linear fit, recent level vs earlier level, spike ratio, favorites share,
-// session length, age, projected 30-day total vs the visits still needed, recent
-// acceleration, last-day share of the 14-day total, and the platform drift
-// measured on established games). Weights fitted on the 12 public practice
-// snapshots (2,325 eligible games, 68 breakouts); leave-one-snapshot-out CV mean
-// checker score 0.666, 11/12 passed at bar 0.4 (baselines: last-day 0.064,
-// total-visits 0.046, both 0/12). List length adapts to the week kind via drift:
-// viral weeks pick 10, normal 7, quiet 4, nothing-broke-out weeks pick none.
+// Method: per-game QUADRATIC RIDGE REGRESSION on the log 30-day outcome —
+// a linear model on the 28 base features (growth slope + R^2 of the
+// log-linear fit, recent level vs earlier level, spike ratio, favorites
+// share, session length, age, projected 30-day total vs the visits still
+// needed, recent acceleration, last-day share of the 14-day total, log of
+// last-3-days over need, the platform drift measured on established games,
+// recent level vs the game's own early median, the recent-ramp slope, the
+// share of nonzero days in the last 7, the launch burst over need, and the
+// launch burst over the game's own median day) PLUS all pairwise products
+// of their z-scores (434 terms total). The target is the CONTINUOUS outcome
+// the kit ships for every game (total visits after 30 days), not the binary
+// breakout flag: breakouts == eligible & outcome >= 100000 (verified), and
+// the binary label throws away magnitude — a 101k game and a 500k game are
+// both "1", and with only 68/2325 positives the boundary is hard to learn.
+// Regression on log(outcome) uses all 2,325 points and directly estimates
+// how far above/below the 100k bar each game sits. Weights fitted on the 12
+// public practice snapshots; leave-one-snapshot-out CV mean checker score
+// 0.7696, 12/12 passed at bar 0.4 (v2.7 quad-logistic: 0.725, 11/12;
+// baselines: last-day 0.064, total-visits 0.046, both 0/12).
+// List length adapts to the week kind via drift: viral weeks pick 10, normal
+// 7, quiet 4, nothing-broke-out weeks pick none (drift gate only, no rescue
+// — the LOSO evaluation used the plain drift-cap picker).
 // v2.1 change (recorded rebuild, 4 Des ~12:25 WIB): NaN/-Infinity guard in
 // features() — an empty daily_visits array made Math.max(...d) = -Infinity
 // and d[d.length-1] = undefined, leaking NaN into the score (p = NaN, sort
@@ -56,12 +69,82 @@
 // (~35): its first breakout needs rank #1 and its second sits at rank 48-116 —
 // judged out of reach with this model family; no further local tuning is
 // justified without R1 evidence.
-// the empty-list gate is now conditioned on model confidence too — a week whose
-// drift looks like "nothing" but whose top game scores p >= 0.5 is rescued and
-// ranked normally (quiet cap). On practice data this changes nothing (nothing
-// weeks top out at p 0.21-0.26); it only hedges a hidden quiet week landing just
-// past the drift cutoff.
-//
+// v2.6 change (iteration round, 5 Des ~00:50 WIB — REXT: "buktikan bisa
+// ngalahin pemenang", bukan janji): TWO changes, each validated by LOSO +
+// in-sample before adoption: (1) LOGNEED — log(last3/need) as a 23rd feature
+// (weight +0.23: spreads the small values the raw last3/need ratio compresses;
+// p05 0.61 -> 0.70, p08 0.87 stays). (2) THRESHOLD 0.15 -> 0.17 — the marginal
+// picks at p 0.13-0.18 in normal weeks are mostly noise and dilute the nDCG
+// denominator; pruning them lifts p04 0.57 -> 0.64 and p05 0.61 -> 0.68. The
+// threshold plateau 0.16-0.18 beats v2.5b on BOTH metrics in every feature
+// variant tried (LOSO 0.666-0.671, in-sample 0.718-0.724), so it is not a
+// lucky grid point. Refit: LOSO 0.666 -> 0.670, 11/12; in-sample 12/13,
+// mean 0.712 -> 0.724 (official checker). p01 STILL 0.00 (unchanged —
+// out of reach, not chased); the +absgrowth p01 crack (0.17 in-sample) was
+// REJECTED because its LOSO fell to 0.658.
+// v2.7 change (iteration round, 5 Des ~01:00-01:30 WIB — REXT: skor harus JAUH
+// di atas skor tertinggi sekarang karena #1 final pasti tembus lebih jauh;
+// v2.6 +0.012 dinilai kekecilan): STRUCTURAL leap, not a tweak. (1) THREE new
+// base features, each validated by LOSO + in-sample: L3_OVER_MED7 — last3
+// over the game's own first-7-days median (a game now much bigger than at
+// launch; cracks p01 to 0.17 on its own), RAMP_SLOPE — log-linear slope over
+// the last 4 nonzero days, shrunk by support (a sustained ramp, not a 2-day
+// spike), NZ7 — share of nonzero days in the last 7 (recent activity).
+// (2) QUADRATIC expansion — all pairwise products of the 26 z-scored base
+// features (377 terms, L2=4.0): the model can now express interactions the
+// linear model could not (new-launch spike only with a sustained ramp; big
+// steady game even with a flat slope). Refit: LOSO 0.670 -> 0.725, 11/12;
+// in-sample 12/13 -> 13/13, mean 0.724 -> 0.844 (official checker). p01
+// CRACKED: 0.00 -> 0.53 in-sample, 0.39 LOSO (held-out week — just under the
+// 0.4 bar, but a real held-out gain from 0.00). The L2 plateau 2-7 is flat
+// (LOSO 0.719-0.730, in-sample 0.835-0.858), so L2=4 is the centre, not a
+// lucky grid point. The expected-nDCG list-size selector was tried and
+// REJECTED (LOSO fell to 0.668, in-sample to 0.715) — the picker stays the
+// v2.6 threshold+cap rule. Nothing-week gate margin: topP 0.09-0.19 on
+// p10/p11/p12, well under the 0.5 rescue threshold.
+// v2.8 change (iteration round, 5 Des ~01:30-03:00 WIB — REXT 01:21 WIB:
+// kejar skor SETINGGI MUNGKIN, kalahin skor tertinggi sejauh mungkin, jangan
+// bilang gabisa sebelum dikerjakan; tanpa patokan angka): (1) NEW TARGET —
+// the continuous outcome itself: ridge regression on log(outcome) instead
+// of binary logistic (the binary label throws away magnitude; regression
+// uses all 2,325 points). Quad-ridge alone: LOSO 0.7325 (vs 0.725 logistic).
+// (2) TWO burst features, each validated by LOSO: BURST3_OVER_NEED — the
+// biggest of the first 3 nonzero days over the daily visits still needed
+// (a brand-new launch whose first days are already big; alone: LOSO 0.7602,
+// p01 0.39 -> 0.61, p06 0.41 -> 0.52) — and BURST3_OVER_MED — the same burst
+// over the game's own median day (p04 0.55 -> 0.72; combined: LOSO 0.7696,
+// 12/12, L2=15 plateau 15-20). (3) The picker is now a threshold on the
+// predicted log-outcome (11.11 = log(100000) - 0.4) with the drift caps and
+// NO rescue — the LOSO evaluation used the plain drift-cap picker. REJECTED
+// with evidence: probit picker (0.7166), log(future30) target (0.7552),
+// Huber regression (0.7587), z-score ensembles (0.688), ListNet (0.47),
+// relative-threshold picker (0.7047), quad-logistic+burst3 (0.7177), 24 other
+// single features (all <= 0.7602). Remaining LOSO loss is mostly latent
+// late-risers (flat at snapshot, rise only after — the rules say nothing in
+// the snapshot shows them) at ranks 52-167.
+// v2.9 change (iteration round, 5 Des ~03:30-05:00 WIB — REXT: setinggi
+// mungkin, tanpa patokan angka): (1) ONE new base feature, validated by LOSO:
+// FAV_YOUNG — favorites share divided by log(age+1) (a young game's
+// engagement matters more than the model's raw fav_ratio credits — the
+// missed young breakouts repeatedly have the highest fav_ratio among their
+// lookalikes; the quad expansion only has pairwise products, so the
+// ratio form is genuinely new). LOSO 0.7696 -> 0.7766, 12/12, stable across
+// L2 10-20 (plateau, not a lucky point); threshold 11.11 re-confirmed as
+// the peak (10.96 -> 0.7349, 11.26 -> 0.7243). REJECTED with evidence: 13
+// other single features (dq_young/dq_flat/dq_old_flat/pre_share/fav_per_day/
+// young_burst/last_share7 all <= 0.7689 — the triple products HURT, p01
+// 0.61 -> 0.39-0.47), all 10 combos (best 0.7750, below fav_young alone),
+// residual boosting (0.7696-0.7702 — stage-2 residuals are noise), sample-
+// weighted ridge (0.25-0.63, catastrophic), winsorized targets (<= 0.7776,
+// a single-case rounding difference — noise). (2) The nothing-week drift
+// gate is now an OR-1 gate on FIVE week-level stats (median/mean/p25/
+// visits-weighted slope of established games + share with slope > 0), each
+// at its mid-gap cutoff: a hidden nothing week must evade all five trip
+// wires (practice margins: breakout weeks >= +0.0061 above every cutoff,
+// nothing weeks <= -0.0061 below). LOSO unchanged (0.7766, 12/12) — the
+// gate is insurance for the hidden set, not a practice gain: max-pred and
+// count-above-threshold do NOT separate nothing weeks (p10 max pred 11.52
+// exceeds breakout p01's 11.38), so drift stats are the only separator.
 // Pure Node 22 stdlib, no network, no clock, no randomness: two runs write the
 // same bytes. Reads /input/<id>.in, writes /output/<id>.out (override with
 // MAKEFUN_INPUT_DIR / MAKEFUN_OUTPUT_DIR for local testing).
@@ -123,6 +206,37 @@ function logLin(d: number[]): { slope: number; r2: number } {
   return { slope, r2: ssTot > 0 ? 1 - ssRes / ssTot : 0 };
 }
 
+/** Same least-squares fit, but the points carry their ORIGINAL day indices
+ * (v2.7: the recent-ramp slope over the last 4 nonzero days — the gaps
+ * between nonzero days matter, so the indices must not be renumbered 0..3;
+ * a constant shift would not change the slope, but a gap does). */
+function logLinIdx(pts: Array<[number, number]>): { slope: number; r2: number } {
+  if (pts.length < 2) return { slope: 0, r2: 0 };
+  let mx = 0;
+  let my = 0;
+  for (const [x, y] of pts) {
+    mx += x;
+    my += y;
+  }
+  mx /= pts.length;
+  my /= pts.length;
+  let den = 0;
+  let num = 0;
+  for (const [x, y] of pts) {
+    den += (x - mx) * (x - mx);
+    num += (x - mx) * (y - my);
+  }
+  const slope = den > 0 ? num / den : 0;
+  let ssRes = 0;
+  let ssTot = 0;
+  for (const [x, y] of pts) {
+    const pred = my + slope * (x - mx);
+    ssRes += (y - pred) * (y - pred);
+    ssTot += (y - my) * (y - my);
+  }
+  return { slope, r2: ssTot > 0 ? 1 - ssRes / ssTot : 0 };
+}
+
 function sum(xs: number[]): number {
   let s = 0;
   for (const x of xs) s += x;
@@ -136,6 +250,44 @@ function platformDrift(games: Game[]): number {
   if (slopes.length === 0) return 0;
   slopes.sort((a, b) => a - b);
   return median(slopes);
+}
+
+/** v2.9: the five week-level drift stats for the OR-1 nothing-week gate.
+ * Each is computed over the established games (>= 25k visits); a week is
+ * "nothing" if ANY stat sits on the nothing side of its mid-gap cutoff.
+ * Percentile uses numpy-style linear interpolation (rank = 0.25*(n-1)). */
+function gateStats(games: Game[]): {
+  med: number; mean: number; p25: number; visw: number; share: number;
+} {
+  const slopes: number[] = [];
+  const visits: number[] = [];
+  for (const g of games) {
+    if (g.visits >= 25000) {
+      slopes.push(logLin(g.daily_visits).slope);
+      visits.push(g.visits);
+    }
+  }
+  if (slopes.length === 0) return { med: 0, mean: 0, p25: 0, visw: 0, share: 0 };
+  const sorted = [...slopes].sort((a, b) => a - b);
+  const med = median(sorted);
+  let mean = 0;
+  let viswNum = 0;
+  let viswDen = 0;
+  let pos = 0;
+  for (let k = 0; k < slopes.length; k++) {
+    mean += slopes[k];
+    viswNum += slopes[k] * visits[k];
+    viswDen += visits[k];
+    if (slopes[k] > 0) pos++;
+  }
+  mean /= slopes.length;
+  const visw = viswDen > 0 ? viswNum / viswDen : 0;
+  const rank = 0.25 * (sorted.length - 1);
+  const lo = Math.floor(rank);
+  const hi = Math.ceil(rank);
+  const frac = rank - lo;
+  const p25 = sorted[lo] * (1 - frac) + sorted[hi] * frac;
+  return { med, mean, p25, visw, share: pos / slopes.length };
 }
 
 function features(g: Game, drift: number): number[] {
@@ -169,6 +321,37 @@ function features(g: Game, drift: number): number[] {
   // the first 7 days; and the last day's share of the 14-day total.
   const accel = logLin(d.slice(-7)).slope - logLin(d.slice(0, 7)).slope;
   const lastShare = d.length > 0 ? log10((last + 1) / (sum(d) + 1)) : 0;
+  // v2.7: three new base features, each validated by LOSO + in-sample.
+  // L3_OVER_MED7 — recent level vs the game's own first-7-days median: a
+  // game now much bigger than at launch (cracks p01 on its own).
+  const first7sorted = [...d.slice(0, 7)].sort((a, b) => a - b);
+  const med7 = d.length > 0 ? median(first7sorted) : 0;
+  const l3OverMed7 = d.length > 0 ? last3 / (med7 + 1) : 0;
+  // RAMP_SLOPE — log-linear slope over the last 4 nonzero days (original day
+  // indices, so gaps count), shrunk by support: a sustained ramp, not a
+  // 2-day spike (separates p02's 4-day ramp breakout from the 2-day spike
+  // ranked above it).
+  const nzPts: Array<[number, number]> = [];
+  for (let i = 0; i < d.length; i++) if (d[i] > 0) nzPts.push([i, Math.log(d[i])]);
+  const last4 = nzPts.slice(-4);
+  const rampSlope = logLinIdx(last4).slope * (Math.min(last4.length, 4) / 4);
+  // NZ7 — share of nonzero days in the last 7: recent activity.
+  const nz7 = d.slice(-7).filter((v) => v > 0).length / 7;
+  // v2.8: two burst features, each validated by LOSO before adoption.
+  // BURST3_OVER_NEED — the biggest of the first 3 nonzero days, over the
+  // daily visits still needed to reach 100k: a brand-new launch whose first
+  // days are already big (the p01/p05/p06 launch breakouts the linear and
+  // quadratic-logistic models ranked at 42-167).
+  // BURST3_OVER_MED — the same burst over the game's own median day: a
+  // launch burst that dwarfs the game's typical day.
+  const burst3 = nz.length > 0 ? Math.max(...nz.slice(0, 3)) : 0;
+  const burst3OverNeed = burst3 / Math.max(1, need);
+  const burst3OverMed = burst3 / (med + 1);
+  // v2.9: FAV_YOUNG — favorites share divided by log(age+1): a young
+  // game's engagement matters more than the raw fav_ratio credits (the
+  // missed young breakouts repeatedly have the highest fav_ratio among
+  // their lookalikes; validated by LOSO before adoption).
+  const favYoung = favRatio / log10(Math.max(1, g.days_since_release) + 1);
   return [
     log10(Math.max(1, g.visits)),
     log10(last3 + 1),
@@ -192,6 +375,18 @@ function features(g: Game, drift: number): number[] {
     last3 / (med + 1),
     accel,
     lastShare,
+    // v2.6: log(last3/need) — spreads the small values the raw last3/need
+    // ratio (feature[14]) compresses; validated by LOSO before adoption.
+    log10(last3 / Math.max(1, need)),
+    // v2.7: the three new base features (order must match weights.json).
+    l3OverMed7,
+    rampSlope,
+    nz7,
+    // v2.8: the two burst features (order must match weights.json).
+    burst3OverNeed,
+    burst3OverMed,
+    // v2.9: fav_young (order must match weights.json).
+    favYoung,
   ];
 }
 
@@ -199,6 +394,19 @@ function features(g: Game, drift: number): number[] {
 function num(v: unknown, fallback: number): number {
   const n = typeof v === "number" ? v : Number(v);
   return Number.isFinite(n) ? n : fallback;
+}
+
+/** Finite-number array fallback: returns exactly `len` numbers, taking finite
+ * values from `v` where present, `fill` otherwise. A missing or corrupt
+ * weights field degrades to a neutral value instead of leaking NaN. */
+function numArr(v: unknown, len: number, fill: number): number[] {
+  const out: number[] = [];
+  const arr = Array.isArray(v) ? v : [];
+  for (let k = 0; k < len; k++) {
+    const n = typeof arr[k] === "number" ? arr[k] : Number(arr[k]);
+    out.push(Number.isFinite(n) ? n : fill);
+  }
+  return out;
 }
 
 /** Integer clamp for list caps: the rules name eleven picks a wrong program. */
@@ -228,54 +436,84 @@ function main(): void {
   }));
   const weightsPath = fileURLToPath(new URL("./weights.json", import.meta.url));
   const model = JSON.parse(readFileSync(weightsPath, "utf8"));
-  const w: number[] = model.weights;
-  const b: number = model.bias;
-  const mu: number[] = model.mu;
-  const sd: number[] = model.sd;
+  // v2.9: quadratic-ridge model — 29 base features, expanded to 464 terms
+  // (29 base + 29*30/2 pairwise products). Same finite-number fallbacks.
+  const NB = 29;
+  const NEXP = NB + (NB * (NB + 1)) / 2; // 464
+  const w: number[] = numArr(model.weights, NEXP, 0);
+  const b: number = num(model.bias, 9.05);
+  const mu: number[] = numArr(model.mu, NB, 0);
+  const sd: number[] = numArr(model.sd, NB, 1);
+  const muExp: number[] = numArr(model.mu_exp, NEXP, 0);
+  const sdExp: number[] = numArr(model.sd_exp, NEXP, 1);
   // Scalar config validated with finite-number fallbacks (fitted defaults):
   // a weights.json with a missing/corrupt field degrades, never NaN.
-  const threshold: number = num(model.threshold, 0.15);
-  const rescueTopP: number = num(model.rescue_top_p, 0.5);
+  // v2.8: the threshold is on the predicted log-outcome (11.11 = log(100000)
+  // - 0.4), NOT a probability — there is no sigmoid and no rescue.
+  const threshold: number = num(model.threshold, 11.11);
   const driftNothing: number = num(model.drift_nothing, -0.018);
   const driftViral: number = num(model.drift_viral, 0.02);
   const driftNormal: number = num(model.drift_normal, -0.005);
   const capViral: number = clampInt(num(model.cap_viral, 10), 0, 10);
   const capNormal: number = clampInt(num(model.cap_normal, 7), 0, 10);
   const capQuiet: number = clampInt(num(model.cap_quiet, 4), 0, 10);
+  // v2.9: OR-1 nothing-gate cutoffs (mid-gap, fitted defaults).
+  const gateMean: number = num(model.gate_mean, -0.0086);
+  const gateP25: number = num(model.gate_p25, -0.0305);
+  const gateVisw: number = num(model.gate_visw, -0.0176);
+  const gateShare: number = num(model.gate_share, 0.2087);
   const drift = platformDrift(games);
+  const gs = gateStats(games);
 
   let ranked: string[] = [];
-  // Score every eligible game first; the empty-list decision needs max p.
-  const scored: Array<{ id: string; p: number }> = [];
+  // Score every eligible game first; the empty-list decision needs the drift.
+  const scored: Array<{ id: string; s: number }> = [];
   for (const g of games) {
     if (g.visits >= 25000) continue;
     const f = features(g, drift);
+    // v2.8: quadratic expansion — z-score the 28 base features, then all
+    // pairwise products z[i]*z[j] (i<=j), in the same order as the fit
+    // (base first, then (0,0),(0,1),...,(0,27),(1,1),...,(27,27)).
+    const z1: number[] = [];
+    for (let k = 0; k < NB; k++) z1.push((f[k] - mu[k]) / sd[k]);
+    const expanded: number[] = [...z1];
+    for (let i = 0; i < NB; i++) {
+      for (let j = i; j < NB; j++) expanded.push(z1[i] * z1[j]);
+    }
     let z = b;
-    for (let k = 0; k < w.length; k++) z += w[k] * ((f[k] - mu[k]) / sd[k]);
-    z = Math.min(Math.max(z, -30), 30);
-    const p = 1 / (1 + Math.exp(-z));
-    scored.push({ id: g.id, p });
+    for (let k = 0; k < NEXP; k++) z += w[k] * ((expanded[k] - muExp[k]) / sdExp[k]);
+    // v2.8: the score IS the predicted log-outcome (ridge) — no sigmoid.
+    scored.push({ id: g.id, s: z });
   }
-  scored.sort((a, c) => c.p - a.p || (a.id < c.id ? -1 : a.id > c.id ? 1 : 0));
+  scored.sort((a, c) => c.s - a.s || (a.id < c.id ? -1 : a.id > c.id ? 1 : 0));
   // A snapshot listing the same id twice would emit a repeated pick — one of
-  // the rule-named wrong programs (RULES.txt). Keep the highest-p occurrence.
+  // the rule-named wrong programs (RULES.txt). Keep the highest-scoring occurrence.
   const seen = new Set<string>();
   const unique = scored.filter((s) => {
     if (seen.has(s.id)) return false;
     seen.add(s.id);
     return true;
   });
-  const topP = unique.length > 0 ? unique[0].p : 0;
-  // Nothing-broke-out week: output [] — unless the model is very sure about a
-  // game (rescue), which hedges a quiet week landing just past the drift cutoff.
-  if (!(drift < driftNothing && topP < rescueTopP)) {
+  // Nothing-broke-out week: v2.9 OR-1 gate on five week-level drift stats
+  // (median/mean/p25/visits-weighted slope of established games + share
+  // with slope > 0), each at its mid-gap cutoff — a hidden nothing week
+  // must evade all five trip wires. On practice data the gate is LOSO-exact
+  // (0.7766, 12/12): breakout weeks sit >= +0.0061 above every cutoff,
+  // nothing weeks <= -0.0061 below. No rescue.
+  const isNothing =
+    gs.med < driftNothing ||
+    gs.mean < gateMean ||
+    gs.p25 < gateP25 ||
+    gs.visw < gateVisw ||
+    gs.share < gateShare;
+  if (!isNothing) {
     const cap =
       drift > driftViral
         ? capViral
         : drift > driftNormal
           ? capNormal
           : capQuiet;
-    ranked = unique.filter((s) => s.p >= threshold).slice(0, cap).map((s) => s.id);
+    ranked = unique.filter((s) => s.s >= threshold).slice(0, cap).map((s) => s.id);
   }
   // Hard bound: never emit more than 10 picks — eleven picks is a rule-named
   // wrong program (RULES.txt), whatever the weights file says.
